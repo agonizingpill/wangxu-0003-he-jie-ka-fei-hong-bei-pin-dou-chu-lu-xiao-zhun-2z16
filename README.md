@@ -49,6 +49,41 @@ docker compose down
 
 探针输入为从零起计的时间秒、豆温、排气温度和一爆时间。特征为下豆秒、下豆温、发展时间百分比、末段豆温升速（°C/min）和发展阶段的平均排气温。随机森林含 72 棵树，种子为 89，预测分类为欠熟、平衡与烘深。训练限同拼方同滚筒且早于当前上海当地烘焙日的参考，每个参与拟合的日期均包含三个杯测级别。至少需要三个完整日期及 18 条参考。三折 GroupKFold 按日期留组，记录每折平衡准确率及输入摘要 SHA-256。放行要求平均平衡准确率至少 0.70、平衡类置信度至少 0.65，且独立杯测判为平衡。无法满足放行条件时，可凭签署的杯测结果留样待查。合成参考用于复现流程，投产需要本地杯测档案和门店复审标准。
 
+## 升速算法对照评估（原末两点 vs 末分钟拟合）
+
+采样变密后，原 `final_rise_celsius_per_min` 只取最后两个测点，末区间常缩短到数秒，最后一个抖点会被 `×60/Δ秒` 放大。品控的离线对照研究在 `backend/domain/rise_study.py` 中实现，**不改变日常炉次评分**：`domain/features.extract` 与 `domain/scoring` 仍使用原算法和原放行口径。
+
+两种升速定义：
+
+- `original`：原升速算法，末两点豆温斜率 `(T_drop - T_before) × 60 / (t_drop - t_before)`，与入库特征完全同公式；
+- `last_minute_fit`：末 60 秒窗口（`[drop-60, drop]`）内全部测点对豆温做最小二乘线性拟合，斜率 ×60（`--window-seconds` 可调）。
+
+评估规则与工作单一致：
+
+1. 按 `(blend_code, roaster)` 即拼方×滚筒分范围；只纳入**两法都能计算**的参考曲线（末分钟窗口至少两个不同时刻测点），两法使用**同一份冻结样本和同一组按日 GroupKFold 折**，仅替换升速这一个特征列，其余四个特征不变。
+2. 校准闸门与日常模型相同：每个参与日必须含全部三个杯测级别，至少 3 个完整日、18 条参考；凑不齐时该范围状态为 `insufficient_samples`，**只报原因不给指标/结论**。
+3. `--as-of` 即开评时刻，运行开始时冻结样本并生成清单 SHA-256 与确定性 `run_id`；`received_at` 晚于开评时刻的迟到记录标记 `late_arrival` 并留待下次运行（用更晚的 `--as-of` 重跑即会纳入）。
+4. 计算失败按 `--max-attempts` 在**同一冻结样本**上重试，不换样本；任一方法最终失败则该范围 `failed` 且不输出两法指标；两法都完成后才生成逐折平衡准确率与配对差值。
+5. 每条旧参考补传曲线经 `POST /calibration/references/{code}/curve`（admin）留存为 `curve_source='backfilled'`，并用原 `extract` 把曲线算回五个原特征；研究报告附补传曲线回算值与库内原特征的核对。新参考导入即随 `points` 留存原曲线（迁移 `040_reference_curves.sql`）。
+
+运行（在 `backend/` 目录）：
+
+```bash
+# 仓库种子里的 45 条 BROWN-42/drum-a 参考曲线（稀疏六点导出，用于等价性核对）
+python -m scripts.rise_rate_study --source demo --as-of 2026-11-28T12:00:00+08:00
+
+# 内置确定性合成稠密场景：5 秒采样、末点抖动、新旧谱系、迟到、不可算与样本不足范围
+python -m scripts.rise_rate_study --source dense-demo --as-of 2026-12-02T12:00:00+08:00
+
+# 品控导出的真实曲线（JSON 数组或 {"records":[...]}，亦支持 JSONL）
+python -m scripts.rise_rate_study --source json --input /path/to/reference_curves.json
+
+# 直接从 PostgreSQL 中的校准参考曲线读取（需 DATABASE_URL 等环境变量）
+DATABASE_URL=... python -m scripts.rise_rate_study --source db
+```
+
+报告写入 `artifacts/rise-rate-study/<run_id>/report.json` 与 `report.md`，并刷新 `latest-report.{json,md}`；JSON 含冻结清单、排除明细、共用折、两法逐折平衡准确率、均值与差值、旧参考回算核对和重试记录。`backend/tests/test_rise_study.py` 覆盖算法等价性、抖动敏感性、冻结/迟到/确定性、样本不足闸门、共用折、与 `train_and_grade` 原臂逐折一致、重试不改样本和 CLI。
+
 ## 技术与目录
 
 - Python 3.11、FastAPI 和 Uvicorn 提供 JSON API。PostgreSQL 保存实体和持久任务队列，Redis 支持进程心跳，Nginx 转发 HTTP。

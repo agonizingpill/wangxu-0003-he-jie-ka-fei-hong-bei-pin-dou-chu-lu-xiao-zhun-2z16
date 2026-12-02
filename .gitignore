@@ -25,7 +25,10 @@ out/
 .cache/
 .vite/
 .parcel-cache/
+.coverage
 coverage/
+.pytest_cache/
+htmlcov/
 __pycache__/
 *.pyc
 venv/
